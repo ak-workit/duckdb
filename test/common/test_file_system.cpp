@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "bound_file_system.hpp"
 #include "duckdb/common/compression/compressed_file_handle.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
@@ -408,6 +409,9 @@ TEST_CASE("Test file operations", "[file_system]") {
 	REQUIRE(file_metadata.file_size == 4096);
 	REQUIRE(file_metadata.file_type == FileType::FILE_TYPE_REGULAR);
 	REQUIRE(file_metadata.last_modification_time > timestamp_t {-1});
+	REQUIRE(fs.GetFileSize(*handle) == file_metadata.file_size);
+	REQUIRE(fs.GetLastModifiedTime(*handle) == file_metadata.last_modification_time);
+	REQUIRE(fs.GetFileType(*handle) == file_metadata.file_type);
 
 	// read the 10 integers back
 	REQUIRE_NOTHROW(handle->Read(FsTestContext(), (void *)test_data, sizeof(int64_t) * INTEGER_COUNT, 0));
@@ -1093,6 +1097,41 @@ TEST_CASE("exclusive create fails when the file exists", "[file_system]") {
 	}
 }
 
+#ifndef _WIN32
+TEST_CASE("A failed close of a written file is reported", "[file_system]") {
+	auto &fs = TestLocalFileSystem();
+	auto fname = TestCreatePath("failed_close_test_file");
+	auto flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE;
+	unique_ptr<FileHandle> handle;
+	auto open_file = [&]() {
+		handle = fs.OpenFile(fname, flags);
+	};
+	fs.TryRemoveFile(fname);
+
+	REQUIRE(TestOpenWithFailingClose(fname, open_file));
+	REQUIRE_THROWS_WITH(handle->Close(), Catch::Matchers::Contains("Could not close file"));
+	REQUIRE_NOTHROW(handle->Close());
+
+	// destroying the handle or aborting the write ignores the error
+	REQUIRE(TestOpenWithFailingClose(fname, open_file));
+	REQUIRE_NOTHROW(handle.reset());
+	fs.RemoveFile(fname);
+	flags |= FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE;
+	REQUIRE(TestOpenWithFailingClose(fname, open_file));
+	REQUIRE_NOTHROW(handle->AbortWrite());
+	REQUIRE(!fs.FileExists(fname));
+
+	// a handle opened for reading ignores the error
+	open_file();
+	handle->Close();
+	flags = FileFlags::FILE_FLAGS_READ;
+	REQUIRE(TestOpenWithFailingClose(fname, open_file));
+	REQUIRE_NOTHROW(handle->Close());
+	handle.reset();
+	fs.RemoveFile(fname);
+}
+#endif
+
 // ------------------------------------------------------------------------------------------------
 // Path struct tests
 // ------------------------------------------------------------------------------------------------
@@ -1181,6 +1220,24 @@ TEST_CASE("Path parses and correctly structures fields", "[file_system]") {
 		CHECK_THROWS(Path::FromString(R"(\\\\ab)"));
 		CHECK_THROWS(Path::FromString(R"(\\foo\)"));
 		CHECK_THROWS(Path::FromString(R"(\\foo\\)"));
+
+		// '/' and '\' are interchangeable
+		for (auto &path : {R"(//foo/bar/a/b)", R"(\\foo/bar/a/b)", R"(//foo\bar\a/b)", R"(/\foo/bar\a\b)"}) {
+			CAPTURE(path);
+			output = Path::FromString(path);
+			CHECK(output.GetScheme() == R"(\\)");
+			CHECK(output.GetAuthority() == R"(foo\bar)");
+			CHECK(output.GetAnchor() == R"(\)");
+			CHECK(output.IsAbsolute());
+			CHECK(output.GetPath() == R"(a\b)");
+		}
+
+		CHECK_THROWS(Path::FromString("//foo/"));
+		CHECK_THROWS(Path::FromString("//foo//"));
+
+		// these don't name a server and a share, so they are still local paths
+		CHECK(Path::FromString("//foo").ToString() == "/foo");
+		CHECK(Path::FromString("///foo/bar").ToString() == "/foo/bar");
 	}
 #endif
 }
@@ -1428,6 +1485,11 @@ TEST_CASE("Path::JoinPath table-based tests", "[file_system]") {
 		    make_tuple(OK_, R"(\\?\UNC\server\share)", R"(sub\.\dir)",  R"(\\?\UNC\server\share\sub\dir)"),
 		    make_tuple(OK_, R"(\\?\c:\sub)", R"(dir)",                  R"(\\?\C:\sub\dir)"),
 
+		    // UNC with forward slashes
+		    make_tuple(OK_, "//server/share", "sub",                    R"(\\server\share\sub)"),
+		    make_tuple(OK_, "//server/share", R"(\\server\share\sub)",  R"(\\server\share\sub)"),
+		    make_tuple(OK_, "//?/UNC/server/share", "sub",              R"(\\?\UNC\server\share\sub)"),
+
 		    // '..' dropping at front of abs path
 		    make_tuple(OK_, R"(\\server\share)", R"(..\sibling)", R"(\\server\share\sibling)"),
 
@@ -1491,6 +1553,7 @@ TEST_CASE("Path attributes", "[file_system]") {
 			    make_tuple(R"(C:\foo)",          ABS, LOCAL_),
 			    make_tuple(R"(C:foo)",           REL, LOCAL_),
 			    make_tuple(R"(\\server\share)",  ABS, REMOTE),
+			    make_tuple("//server/share",     ABS, REMOTE),
 			    make_tuple(R"(\\?\C:\foo)",      ABS, LOCAL_),
 			}));
 		}
@@ -1632,6 +1695,33 @@ string GenString(idx_t len) {
 	}
 	REQUIRE(res.length() == len);
 	return res;
+}
+
+TEST_CASE("Glob on UNC paths with either separator on Windows", "[file_system]") {
+	auto &fs = TestLocalFileSystem();
+	auto dir = TestMakeAbsolute(TestCreatePath("unc_glob"), FileSystem::GetWorkingDirectory());
+	fs.CreateDirectory(dir);
+	CreateDummyFile(fs.JoinPath(dir, "a.csv"));
+	CreateDummyFile(fs.JoinPath(dir, "b.csv"));
+
+	// reach the same directory through the administrative share of its drive, e.g. \\localhost\C$
+	auto unc_dir = StringUtil::Replace(dir, "/", "\\");
+	REQUIRE(unc_dir[1] == ':');
+	unc_dir = R"(\\localhost\)" + unc_dir.substr(0, 1) + "$" + unc_dir.substr(2);
+	if (!fs.DirectoryExists(unc_dir)) {
+		// the share is only available to administrators
+		return;
+	}
+	auto forward_unc_dir = StringUtil::Replace(unc_dir, "\\", "/");
+
+	REQUIRE(fs.Glob(unc_dir + R"(\*.csv)").size() == 2);
+	REQUIRE(fs.Glob(forward_unc_dir + "/*.csv").size() == 2);
+	REQUIRE(fs.Glob(unc_dir + "/*.csv").size() == 2);
+
+	// directories are created on the share and not on the local drive
+	auto nested = fs.JoinPath(forward_unc_dir, "x/y");
+	fs.CreateDirectoriesRecursive(nested);
+	REQUIRE(fs.DirectoryExists(fs.JoinPath(dir, "x/y")));
 }
 
 TEST_CASE("Test long paths on Windows", "[file_system]") {
@@ -1846,3 +1936,101 @@ TEST_CASE("file_search_path skips inaccessible directories for exact and glob lo
 	REQUIRE(CHECK_COLUMN(globbed, 0, {42}));
 }
 #endif
+
+namespace {
+
+//! Serves local files under a remote prefix and counts the existence checks it gets
+class ListedFileSystem : public LocalFileSystem {
+public:
+	static constexpr const char *PREFIX = "s3://listed-file-test/";
+
+public:
+	string GetName() const override {
+		return "ListedFileSystem";
+	}
+
+	bool CanHandleFile(const string &path) override {
+		return StringUtil::StartsWith(path, PREFIX);
+	}
+
+	unique_ptr<MultiFileList> GlobFilesExtended(Context &, const string &path, const FileGlobInput &) override {
+		OpenFileInfo file(path);
+		if (lists_files) {
+			file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+			file.extended_info->options["etag"] = Value("etag");
+			if (lists_size) {
+				file.extended_info->options["file_size"] = Value::UBIGINT(0);
+			}
+		}
+		duckdb::vector<OpenFileInfo> files;
+		files.push_back(std::move(file));
+		return make_uniq<SimpleMultiFileList>(std::move(files));
+	}
+
+	bool FileExists(Context &context, const string &filename) override {
+		existence_checks++;
+		return LocalFileSystem::FileExists(context, filename.substr(string(PREFIX).size()));
+	}
+
+public:
+	//! Whether the glob gives the file with its details, as a remote listing does
+	bool lists_files = true;
+	//! Whether those details include the size
+	bool lists_size = true;
+	atomic<idx_t> existence_checks {0};
+};
+
+} // namespace
+
+TEST_CASE("read_blob does not check that a remote file exists when the glob listed it", "[file_system]") {
+	auto &fs = TestLocalFileSystem();
+	const auto fname = TestCreatePath("read_blob_listed_file");
+	fs.TryRemoveFile(fname);
+	CreateDummyFile(fname);
+
+	DuckDB db(nullptr);
+	auto listed_fs_p = make_uniq<ListedFileSystem>();
+	auto &listed_fs = *listed_fs_p;
+	VirtualFileSystem::Get(*db.instance).RegisterSubSystem(std::move(listed_fs_p));
+	Connection con(db);
+
+	const auto remote_name = ListedFileSystem::PREFIX + fname;
+	const auto query = "SELECT filename FROM read_blob('" + remote_name + "')";
+	auto result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 0, {Value(remote_name)}));
+	REQUIRE(listed_fs.existence_checks == 0);
+	result = con.Query("SELECT count(*) FROM read_blob('" + remote_name + "')");
+	REQUIRE(CHECK_COLUMN(result, 0, {Value::BIGINT(1)}));
+	REQUIRE(listed_fs.existence_checks == 0);
+
+	// a file listed without a size is still checked
+	listed_fs.lists_size = false;
+	result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 0, {Value(remote_name)}));
+	REQUIRE(listed_fs.existence_checks == 1);
+
+	// and so is a path the glob passed on without looking
+	listed_fs.lists_files = false;
+	result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 0, {Value(remote_name)}));
+	REQUIRE(listed_fs.existence_checks == 2);
+
+	// which gives no row when the file does not exist
+	fs.RemoveFile(fname);
+	result = con.Query(query);
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->RowCount() == 0);
+	REQUIRE(listed_fs.existence_checks == 3);
+
+	// a file listed with a size still gives a row when it is gone
+	listed_fs.lists_files = true;
+	listed_fs.lists_size = true;
+	result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 0, {Value(remote_name)}));
+	REQUIRE(listed_fs.existence_checks == 3);
+
+	// and so does a file the caller gives with a size
+	result = con.Query("SELECT filename FROM read_blob([{'filename': '" + remote_name + "', 'file_size': 1}])");
+	REQUIRE(CHECK_COLUMN(result, 0, {Value(remote_name)}));
+	REQUIRE(listed_fs.existence_checks == 3);
+}
